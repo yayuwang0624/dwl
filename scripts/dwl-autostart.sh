@@ -40,6 +40,8 @@ run_once fcitx5       fcitx5 -d
 run_once emacs        emacs
 run_once zen-bin      zen-browser
 run_once volnoti      volnoti
+run_once flameshot    flameshot
+run_once pavucontrol  pavucontrol
 run_once Discord      discord
 
 pactl set-sink-mute "$(pactl get-default-sink)" 1
