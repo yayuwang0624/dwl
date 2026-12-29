@@ -102,24 +102,15 @@ automatically, you will need to configure it prior to launching `dwl`, e.g.:
     mkdir -p $XDG_RUNTIME_DIR
     dwl
 
-### Status information
+### Status bar
 
-Information about selected layouts, current window title, app-id, and
-selected/occupied/urgent tags is written to the stdin of the `-s` command (see
-the `STATUS INFORMATION` section in `_dwl_(1)`).  This information can be used to
-populate an external status bar with a script that parses the
-information. Failing to read this information will cause dwl to block, so if you
-do want to run a startup command that does not consume the status information,
-you can close standard input with the `<&-` shell redirection, for example:
+This tree has no built-in bar and doesn't print its status. Bars get tags, layout
+and title through the `dwl-ipc-unstable-v2` protocol, and the window list through
+`wlr-foreign-toplevel-management`. [Waybar] supports both, with its `dwl/tags`,
+`dwl/window` and `wlr/taskbar` modules, and also provides the system tray.
 
-    dwl -s 'foot --server <&-'
-
-If your startup command is a shell script, you can achieve the same inside the
-script with the line
-
-    exec <&-
-
-To get a list of status bars that work with dwl consult our [wiki].
+`scripts/start-dwl` starts a session from a TTY, with `scripts/dwl-autostart.sh`
+as the `-s` command. `make install` installs both, with dwl, to `~/.local`.
 
 ### (Known) Java nonreparenting WM issue
 Certain IDEs don't display correctly unless an environmental variable for Java AWT
@@ -148,7 +139,7 @@ given the base on which it is built. Implemented default features are:
 - Configurable HiDPI/multi-DPI support
 - Idle-inhibit protocol which lets applications such as mpv disable idle
   monitoring
-- Provide information to external status bars via stdout/stdin
+- Provide information to external status bars via dwl-ipc
 - Urgency hints via xdg-activate protocol
 - Support screen lockers via ext-session-lock-v1 protocol
 - Various Wayland protocols
@@ -211,7 +202,7 @@ Also, thanks to our current lead developers:
 [runit]: http://smarden.org/runit/faq.html#userservices
 [s6]: https://skarnet.org/software/s6/
 [wlroots]: https://gitlab.freedesktop.org/wlroots/wlroots/
-[wiki]: https://codeberg.org/dwl/dwl/wiki/Home#compatible-status-bars
+[Waybar]: https://github.com/Alexays/Waybar
 [Discord server]: https://discord.gg/jJxZnrGPWN
 [Wayland]: https://wayland.freedesktop.org/
 [#dwl-official:matrix.org]: https://matrix.to/#/#dwl-official:matrix.org
