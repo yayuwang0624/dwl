@@ -1,11 +1,13 @@
 /*
  * See LICENSE file for copyright and license details.
  */
+#include <fcntl.h>
 #include <getopt.h>
 #include <libinput.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
+#include <libdrm/drm_fourcc.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +32,7 @@
 #include <wlr/types/wlr_ext_image_capture_source_v1.h>
 #include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
+#include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_gamma_control_v1.h>
 #include <wlr/types/wlr_idle_inhibit_v1.h>
@@ -66,6 +69,7 @@
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/util/log.h>
 #include <wlr/util/region.h>
 #include <xkbcommon/xkbcommon.h>
@@ -75,21 +79,25 @@
 #include <xcb/xcb_icccm.h>
 #endif
 
+#include "dwl-ipc-unstable-v2-protocol.h"
 #include "xdg-shell-protocol.h"
 #include "util.h"
 
 /* macros */
 #define CLEANMASK(mask)         (mask & ~WLR_MODIFIER_CAPS)
-#define VISIBLEON(C, M)         ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]))
-#define TAGMASK                 ((1u << TAGCOUNT) - 1)
+#define VISIBLEON(C, M)         ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]) && !(C)->ishidden)
+#define VISIBLE(C, M)           ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]))
+#define TAGMASK                 ((1u << LENGTH(tags)) - 1)
 #define LISTEN(E, L, H)         wl_signal_add((E), ((L)->notify = (H), (L)))
 
 /* enums */
+enum { SchemeNorm, SchemeSel, SchemeUrg }; /* border colors */
 enum { CurNormal, CurPressed, CurMove, CurResize }; /* cursor */
 enum { XDGShell, LayerShell, X11 }; /* client types */
 enum { LyrBg, LyrBottom, LyrTile, LyrFloat, LyrTop, LyrFS, LyrUnmanaged, LyrOverlay,
 	LyrIMPopup, LyrBlock, NUM_LAYERS }; /* scene layers */
 enum { AxisUp, AxisRight, AxisDown, AxisLeft };
+enum { ClkClient, ClkRoot }; /* clicks */
 
 typedef union {
 	int i;
@@ -106,12 +114,14 @@ typedef struct {
 } Axis;
 
 typedef struct {
+	unsigned int click;
 	unsigned int mod;
 	unsigned int button;
 	void (*func)(const Arg *);
 	const Arg arg;
 } Button;
 
+typedef struct Pertag Pertag;
 typedef struct Monitor Monitor;
 typedef struct {
 	/* Must keep this field first */
@@ -136,6 +146,11 @@ typedef struct {
 	} surface;
 	struct wlr_xdg_toplevel_decoration_v1 *decoration;
 	struct wlr_ext_foreign_toplevel_handle_v1 *foreign_toplevel_handle;
+	struct wlr_foreign_toplevel_handle_v1 *wlr_toplevel_handle; /* for waybar's taskbar and xremap */
+	Monitor *toplevel_mon; /* the output wlr_toplevel_handle is on, NULL if on a hidden tag */
+	struct wl_listener toplevel_activate;
+	struct wl_listener toplevel_minimize;
+	struct wl_listener toplevel_close;
 	struct wlr_scene *image_capture_scene;
 	struct wlr_ext_image_capture_source_v1 *image_capture_source;
 	struct wlr_scene_tree *image_capture_tree;
@@ -160,6 +175,7 @@ typedef struct {
 	unsigned int bw;
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen;
+	int ishidden, tempshow;
 } Client;
 
 typedef struct {
@@ -204,8 +220,15 @@ typedef struct {
 	void (*arrange)(Monitor *);
 } Layout;
 
+typedef struct {
+	struct wl_resource *resource;
+	Monitor *mon;
+	struct wl_list link;
+} DwlIpcOutput;
+
 struct Monitor {
 	struct wl_list link;
+	struct wl_list dwl_ipc_outputs; /* DwlIpcOutput.link */
 	struct wlr_output *wlr_output;
 	struct wlr_scene_output *scene_output;
 	struct wlr_scene_rect *fullscreen_bg; /* See createmon() for info */
@@ -219,6 +242,7 @@ struct Monitor {
 	struct wlr_box w; /* window area, layout-relative */
 	struct wl_list layers[4]; /* LayerSurface.link */
 	const Layout *lt[2];
+	Pertag *pertag;
 	unsigned int seltags;
 	unsigned int sellt;
 	uint32_t tagset[2];
@@ -227,6 +251,7 @@ struct Monitor {
 	int nmaster;
 	char ltsymbol[16];
 	int asleep;
+	int lrpad;
 };
 
 typedef struct {
@@ -255,6 +280,7 @@ typedef struct {
 	uint32_t tags;
 	int isfloating;
 	int monitor;
+	int switchtag; /* view the tag when the client opens */
 } Rule;
 
 typedef struct {
@@ -283,6 +309,7 @@ static void checkidleinhibitor(struct wlr_surface *exclude);
 static void cleanup(void);
 static void cleanupmon(struct wl_listener *listener, void *data);
 static void cleanuplisteners(void);
+static void cyclelayout(const Arg *arg);
 static void closemon(Monitor *m);
 static void commitlayersurfacenotify(struct wl_listener *listener, void *data);
 static void commitlocksurface(struct wl_listener *listener, void *data);
@@ -315,14 +342,43 @@ static void destroypopup(struct wl_listener *listener, void *data);
 static void destroysessionlock(struct wl_listener *listener, void *data);
 static void destroykeyboardgroup(struct wl_listener *listener, void *data);
 static Monitor *dirtomon(enum wlr_direction dir);
+static void dwl_ipc_manager_bind(struct wl_client *client, void *data,
+		uint32_t version, uint32_t id);
+static void dwl_ipc_manager_destroy(struct wl_resource *resource);
+static void dwl_ipc_manager_get_output(struct wl_client *client,
+		struct wl_resource *resource, uint32_t id, struct wl_resource *output);
+static void dwl_ipc_manager_release(struct wl_client *client, struct wl_resource *resource);
+static void dwl_ipc_output_destroy(struct wl_resource *resource);
+static void dwl_ipc_output_printstatus(Monitor *monitor);
+static void dwl_ipc_output_printstatus_to(DwlIpcOutput *ipc_output);
+static void dwl_ipc_output_release(struct wl_client *client, struct wl_resource *resource);
+static void dwl_ipc_output_set_client_tags(struct wl_client *client,
+		struct wl_resource *resource, uint32_t and_tags, uint32_t xor_tags);
+static void dwl_ipc_output_set_layout(struct wl_client *client,
+		struct wl_resource *resource, uint32_t index);
+static void dwl_ipc_output_set_tags(struct wl_client *client,
+		struct wl_resource *resource, uint32_t tagmask, uint32_t toggle_tagset);
+static void focusstackpos(const Arg *arg);
+static void printstatus(void);
+static void pushstackpos(const Arg *arg);
+static void showclient(Client *c);
+static void toplevelactivate(struct wl_listener *listener, void *data);
+static void toplevelclose(struct wl_listener *listener, void *data);
+static void toplevelminimize(struct wl_listener *listener, void *data);
+static void toplevelsync(Client *c);
+static void warp(Client *c);
+static void warpsel(void);
 static void focusclient(Client *c, LayerSurface *l, int lift);
 static void focusmon(const Arg *arg);
-static void focusstack(const Arg *arg);
+static void focusstack(const Arg *arg, int hid);
+static void focusstackhid(const Arg *arg);
+static void focusstackvis(const Arg *arg);
 static Client *focustop(Monitor *m);
 static void forgetoffmons(void);
 static void fullscreennotify(struct wl_listener *listener, void *data);
 static void gpureset(struct wl_listener *listener, void *data);
 static void handlesig(int signo);
+static void hide(const Arg *arg);
 static void incnmaster(const Arg *arg);
 static void inputdevice(struct wl_listener *listener, void *data);
 static const Key *keybinding(uint32_t mods, xkb_keysym_t sym);
@@ -340,12 +396,12 @@ static void motionnotify(uint32_t time, struct wlr_input_device *device, double 
 		double sy, double sx_unaccel, double sy_unaccel);
 static void motionrelative(struct wl_listener *listener, void *data);
 static void moveresize(const Arg *arg);
+static void movestack(const Arg *arg);
 static void outputmgrapply(struct wl_listener *listener, void *data);
 static void outputmgrapplyortest(struct wlr_output_configuration_v1 *config, int test);
 static void outputmgrtest(struct wl_listener *listener, void *data);
 static void pointerfocus(Client *c, LayerSurface* l, struct wlr_surface *surface,
 		double sx, double sy, uint32_t time);
-static void printstatus(void);
 static void powermgrsetmode(struct wl_listener *listener, void *data);
 static void quit(const Arg *arg);
 static void recreaterenderer(void *data);
@@ -370,6 +426,10 @@ static void setsel(struct wl_listener *listener, void *data);
 static void setup(void);
 static struct wlr_scene_node *snapshot(struct wlr_scene_node *node,
 		struct wlr_scene_tree *parent, void *data);
+static void show(const Arg *arg);
+static void showall(const Arg *arg);
+static void shiftboth(const Arg *arg);
+static void shiftview(const Arg *arg);
 static void spawn(const Arg *arg);
 static void startdrag(struct wl_listener *listener, void *data);
 static void tag(const Arg *arg);
@@ -430,6 +490,7 @@ static struct wlr_virtual_pointer_manager_v1 *virtual_pointer_mgr;
 static struct wlr_cursor_shape_manager_v1 *cursor_shape_mgr;
 static struct wlr_output_power_manager_v1 *power_mgr;
 static struct wlr_ext_foreign_toplevel_list_v1 *foreign_toplevel_list;
+static struct wlr_foreign_toplevel_manager_v1 *wlr_toplevel_mgr;
 static struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1 *ext_foreign_toplevel_image_capture_source_manager_v1;
 
 static struct wlr_pointer_constraints_v1 *pointer_constraints;
@@ -521,6 +582,14 @@ static struct wlr_xwayland *xwayland;
 
 #include "ime.h"
 
+struct Pertag {
+	unsigned int curtag, prevtag; /* current and previous tag */
+	int nmasters[LENGTH(tags) + 1]; /* number of windows in master area */
+	float mfacts[LENGTH(tags) + 1]; /* mfacts per tag */
+	unsigned int sellts[LENGTH(tags) + 1]; /* selected layouts */
+	const Layout *ltidxs[LENGTH(tags) + 1][2]; /* matrix of tags and layouts indexes  */
+};
+
 /* function implementations */
 void
 applybounds(Client *c, struct wlr_box *bbox)
@@ -594,7 +663,7 @@ applyrules(Client *c)
 	/* rule matching */
 	const char *appid, *title;
 	uint32_t newtags = 0;
-	int i;
+	int i, switchtag = 0;
 	const Rule *r;
 	Monitor *mon = selmon, *m;
 
@@ -606,6 +675,7 @@ applyrules(Client *c)
 				&& (!r->id || strstr(appid, r->id))) {
 			c->isfloating = r->isfloating;
 			newtags |= r->tags;
+			switchtag |= r->switchtag;
 			i = 0;
 			wl_list_for_each(m, &mons, link) {
 				if (r->monitor == i++)
@@ -616,6 +686,10 @@ applyrules(Client *c)
 
 	c->isfloating |= client_is_float_type(c);
 	setmon(c, mon, newtags);
+	if (switchtag && newtags && mon && !(newtags & mon->tagset[mon->seltags])) {
+		selmon = mon;
+		view(&(Arg){.ui = newtags});
+	}
 }
 
 void
@@ -633,12 +707,13 @@ arrange(Monitor *m)
 					|| wl_list_empty(&c->image_capture_source->resources)));
 	}
 
-	strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol));
+	strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, sizeof(m->ltsymbol));
 
 	if (m->lt[m->sellt]->arrange)
 		m->lt[m->sellt]->arrange(m);
 
 	transactionschedule();
+	printstatus();
 }
 
 void
@@ -665,7 +740,8 @@ void
 arrangelayers(Monitor *m)
 {
 	int i;
-	struct wlr_box usable_area = m->m;
+	struct wlr_box usable_area = m->m, old;
+	Client *c;
 	LayerSurface *l;
 	uint32_t layers_above_shell[] = {
 		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
@@ -679,7 +755,20 @@ arrangelayers(Monitor *m)
 		arrangelayer(m, &m->layers[i], &usable_area, 1);
 
 	if (!wlr_box_equal(&usable_area, &m->w)) {
+		old = m->w;
 		m->w = usable_area;
+		/* The floating layout doesn't move windows, so one that filled the
+		 * old area (e.g. opened before the bar) would end up under the bar */
+		wl_list_for_each(c, &clients, link) {
+			if (c->mon != m)
+				continue;
+			if (c->isfullscreen) {
+				if (wlr_box_equal(&c->prev, &old))
+					c->prev = m->w;
+			} else if (wlr_box_equal(&c->geom, &old)) {
+				resize(c, m->w, 0);
+			}
+		}
 		arrange(m);
 	}
 
@@ -748,6 +837,7 @@ beginmove(Client *c)
 void
 buttonpress(struct wl_listener *listener, void *data)
 {
+	unsigned int click;
 	struct wlr_pointer_button_event *event = data;
 	struct wlr_keyboard *keyboard;
 	uint32_t mods;
@@ -756,6 +846,11 @@ buttonpress(struct wl_listener *listener, void *data)
 	const Button *b;
 
 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+
+	click = ClkRoot;
+	xytonode(cursor->x, cursor->y, NULL, &c, NULL, NULL, NULL);
+	if (c)
+		click = ClkClient;
 
 	switch (event->state) {
 	case WL_POINTER_BUTTON_STATE_PRESSED:
@@ -767,7 +862,7 @@ buttonpress(struct wl_listener *listener, void *data)
 		/* Change focus if the button was _pressed_ over a client
 		   or a layer surface with on-demand keyboard interactivity */
 		xytonode(cursor->x, cursor->y, NULL, &c, &l, NULL, NULL);
-		if (c && (!client_is_unmanaged(c) || client_wants_focus(c))) {
+		if (click == ClkClient && c && (!client_is_unmanaged(c) || client_wants_focus(c))) {
 			focusclient(c, NULL, 1);
 		} else if (l && l->layer_surface->current.keyboard_interactive) {
 			focusclient(NULL, l, 0);
@@ -776,8 +871,7 @@ buttonpress(struct wl_listener *listener, void *data)
 		keyboard = wlr_seat_get_keyboard(seat);
 		mods = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
 		for (b = buttons; b < END(buttons); b++) {
-			if (CLEANMASK(mods) == CLEANMASK(b->mod) &&
-					event->button == b->button && b->func) {
+			if (CLEANMASK(mods) == CLEANMASK(b->mod) && event->button == b->button && click == b->click && b->func) {
 				b->func(&b->arg);
 				return;
 			}
@@ -893,6 +987,7 @@ cleanup(void)
 	/* Destroy after the wayland display (when the monitors are already destroyed)
 	   to avoid destroying them with an invalid scene output. */
 	wlr_scene_node_destroy(&scene->tree.node);
+
 }
 
 void
@@ -900,6 +995,7 @@ cleanupmon(struct wl_listener *listener, void *data)
 {
 	Monitor *m = wl_container_of(listener, m, destroy);
 	LayerSurface *l, *tmp;
+	DwlIpcOutput *ipc_output, *ipc_output_tmp;
 	struct wlr_virtual_pointer_v1 *pointer;
 	size_t i;
 
@@ -919,6 +1015,9 @@ cleanupmon(struct wl_listener *listener, void *data)
 			wlr_layer_surface_v1_destroy(l->layer_surface);
 	}
 
+	wl_list_for_each_safe(ipc_output, ipc_output_tmp, &m->dwl_ipc_outputs, link)
+		wl_resource_destroy(ipc_output->resource);
+
 	wl_list_remove(&m->destroy.link);
 	wl_list_remove(&m->frame.link);
 	wl_list_remove(&m->link);
@@ -928,6 +1027,7 @@ cleanupmon(struct wl_listener *listener, void *data)
 	m->wlr_output->data = NULL;
 	wlr_output_layout_remove(output_layout, m->wlr_output);
 
+	free(m->pertag);
 	closemon(m);
 	wlr_scene_node_destroy(&m->fullscreen_bg->node);
 	free(m);
@@ -1269,6 +1369,7 @@ createmon(struct wl_listener *listener, void *data)
 
 	m = wlr_output->data = ecalloc(1, sizeof(*m));
 	m->wlr_output = wlr_output;
+	wl_list_init(&m->dwl_ipc_outputs);
 
 	for (i = 0; i < LENGTH(m->layers); i++)
 		wl_list_init(&m->layers[i]);
@@ -1284,7 +1385,7 @@ createmon(struct wl_listener *listener, void *data)
 			m->nmaster = r->nmaster;
 			m->lt[0] = r->lt;
 			m->lt[1] = &layouts[LENGTH(layouts) > 1 && r->lt != &layouts[1]];
-			strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol));
+			strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, sizeof(m->ltsymbol));
 			wlr_output_state_set_scale(&state, r->scale);
 			wlr_output_state_set_transform(&state, r->rr);
 			break;
@@ -1309,6 +1410,18 @@ createmon(struct wl_listener *listener, void *data)
 	}
 	wlr_output_commit_state(wlr_output, &state);
 	wlr_output_state_finish(&state);
+
+	m->pertag = ecalloc(1, sizeof(Pertag));
+	m->pertag->curtag = m->pertag->prevtag = 1;
+
+	for (i = 0; i <= LENGTH(tags); i++) {
+		m->pertag->nmasters[i] = m->nmaster;
+		m->pertag->mfacts[i] = m->mfact;
+
+		m->pertag->ltidxs[i][0] = m->lt[0];
+		m->pertag->ltidxs[i][1] = m->lt[1];
+		m->pertag->sellts[i] = m->sellt;
+	}
 
 	wl_list_insert(&mons, &m->link);
 	printstatus();
@@ -1688,6 +1801,211 @@ dirtomon(enum wlr_direction dir)
 	return selmon;
 }
 
+static const struct zdwl_ipc_manager_v2_interface dwl_manager_implementation = {
+	.release = dwl_ipc_manager_release,
+	.get_output = dwl_ipc_manager_get_output
+};
+static const struct zdwl_ipc_output_v2_interface dwl_output_implementation = {
+	.release = dwl_ipc_output_release,
+	.set_tags = dwl_ipc_output_set_tags,
+	.set_client_tags = dwl_ipc_output_set_client_tags,
+	.set_layout = dwl_ipc_output_set_layout
+};
+
+void
+dwl_ipc_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+	struct wl_resource *manager_resource;
+	unsigned int i;
+
+	manager_resource = wl_resource_create(client, &zdwl_ipc_manager_v2_interface, version, id);
+	if (!manager_resource) {
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_resource_set_implementation(manager_resource, &dwl_manager_implementation, NULL, dwl_ipc_manager_destroy);
+
+	zdwl_ipc_manager_v2_send_tags(manager_resource, LENGTH(tags));
+
+	for (i = 0; i < LENGTH(layouts); i++)
+		zdwl_ipc_manager_v2_send_layout(manager_resource, layouts[i].symbol);
+}
+
+void
+dwl_ipc_manager_destroy(struct wl_resource *resource)
+{
+	/* No state to destroy. */
+}
+
+void
+dwl_ipc_manager_get_output(struct wl_client *client, struct wl_resource *resource, uint32_t id, struct wl_resource *output)
+{
+	DwlIpcOutput *ipc_output;
+	struct wlr_output *wlr_output;
+	Monitor *monitor;
+	struct wl_resource *output_resource;
+
+	output_resource = wl_resource_create(client, &zdwl_ipc_output_v2_interface, wl_resource_get_version(resource), id);
+	if (!output_resource)
+		return;
+
+	wlr_output = wlr_output_from_resource(output);
+	monitor = wlr_output ? wlr_output->data : NULL;
+	if (!monitor) {
+		/* Output is gone or not yet a dwl Monitor: hand back an inert resource. */
+		wl_resource_set_implementation(output_resource, &dwl_output_implementation, NULL, dwl_ipc_output_destroy);
+		return;
+	}
+
+	ipc_output = ecalloc(1, sizeof(*ipc_output));
+	ipc_output->resource = output_resource;
+	ipc_output->mon = monitor;
+	wl_resource_set_implementation(output_resource, &dwl_output_implementation, ipc_output, dwl_ipc_output_destroy);
+	wl_list_insert(&monitor->dwl_ipc_outputs, &ipc_output->link);
+	dwl_ipc_output_printstatus_to(ipc_output);
+}
+
+void
+dwl_ipc_manager_release(struct wl_client *client, struct wl_resource *resource)
+{
+	wl_resource_destroy(resource);
+}
+
+void
+dwl_ipc_output_destroy(struct wl_resource *resource)
+{
+	DwlIpcOutput *ipc_output = wl_resource_get_user_data(resource);
+	if (!ipc_output)
+		return;
+	wl_list_remove(&ipc_output->link);
+	free(ipc_output);
+}
+
+void
+dwl_ipc_output_printstatus(Monitor *monitor)
+{
+	DwlIpcOutput *ipc_output;
+	wl_list_for_each(ipc_output, &monitor->dwl_ipc_outputs, link)
+		dwl_ipc_output_printstatus_to(ipc_output);
+}
+
+void
+dwl_ipc_output_printstatus_to(DwlIpcOutput *ipc_output)
+{
+	Monitor *monitor = ipc_output->mon;
+	Client *c, *focused;
+	uint32_t tagmask, state, numclients, has_focus, tag;
+	const char *title, *appid;
+
+	focused = focustop(monitor);
+	zdwl_ipc_output_v2_send_active(ipc_output->resource, monitor == selmon);
+
+	for (tag = 0; tag < (uint32_t)LENGTH(tags); tag++) {
+		numclients = state = has_focus = 0;
+		tagmask = 1 << tag;
+		if ((tagmask & monitor->tagset[monitor->seltags]) != 0)
+			state |= ZDWL_IPC_OUTPUT_V2_TAG_STATE_ACTIVE;
+
+		wl_list_for_each(c, &clients, link) {
+			if (c->mon != monitor)
+				continue;
+			if (!(c->tags & tagmask))
+				continue;
+			numclients++;
+			if (c == focused)
+				has_focus = 1;
+			if (c->isurgent)
+				state |= ZDWL_IPC_OUTPUT_V2_TAG_STATE_URGENT;
+		}
+		zdwl_ipc_output_v2_send_tag(ipc_output->resource, tag, state, numclients, has_focus);
+	}
+
+	title = focused ? client_get_title(focused) : "";
+	appid = focused ? client_get_appid(focused) : "";
+
+	zdwl_ipc_output_v2_send_layout(ipc_output->resource,
+			(uint32_t)(monitor->lt[monitor->sellt] - layouts));
+	zdwl_ipc_output_v2_send_title(ipc_output->resource, title ? title : "");
+	zdwl_ipc_output_v2_send_appid(ipc_output->resource, appid ? appid : "");
+	zdwl_ipc_output_v2_send_layout_symbol(ipc_output->resource, monitor->ltsymbol);
+	if (wl_resource_get_version(ipc_output->resource) >= ZDWL_IPC_OUTPUT_V2_FULLSCREEN_SINCE_VERSION)
+		zdwl_ipc_output_v2_send_fullscreen(ipc_output->resource, focused ? focused->isfullscreen : 0);
+	if (wl_resource_get_version(ipc_output->resource) >= ZDWL_IPC_OUTPUT_V2_FLOATING_SINCE_VERSION)
+		zdwl_ipc_output_v2_send_floating(ipc_output->resource, focused ? focused->isfloating : 0);
+	zdwl_ipc_output_v2_send_frame(ipc_output->resource);
+}
+
+void
+dwl_ipc_output_release(struct wl_client *client, struct wl_resource *resource)
+{
+	wl_resource_destroy(resource);
+}
+
+void
+dwl_ipc_output_set_client_tags(struct wl_client *client, struct wl_resource *resource, uint32_t and_tags, uint32_t xor_tags)
+{
+	DwlIpcOutput *ipc_output;
+	Monitor *monitor;
+	Client *selected_client;
+	unsigned int newtags;
+
+	ipc_output = wl_resource_get_user_data(resource);
+	if (!ipc_output)
+		return;
+
+	monitor = ipc_output->mon;
+	selected_client = focustop(monitor);
+	if (!selected_client)
+		return;
+
+	newtags = ((selected_client->tags & and_tags) ^ xor_tags) & TAGMASK;
+	if (!newtags)
+		return;
+
+	selected_client->tags = newtags;
+	if (selmon == monitor)
+		focusclient(focustop(monitor), NULL, 1);
+	arrange(monitor);
+	printstatus();
+}
+
+void
+dwl_ipc_output_set_layout(struct wl_client *client, struct wl_resource *resource, uint32_t index)
+{
+	DwlIpcOutput *ipc_output = wl_resource_get_user_data(resource);
+	if (!ipc_output)
+		return;
+	if (index >= LENGTH(layouts))
+		return;
+	selmon = ipc_output->mon;
+	setlayout(&(Arg){.v = &layouts[index]});
+}
+
+void
+dwl_ipc_output_set_tags(struct wl_client *client, struct wl_resource *resource, uint32_t tagmask, uint32_t toggle_tagset)
+{
+	DwlIpcOutput *ipc_output = wl_resource_get_user_data(resource);
+	uint32_t newtags = tagmask & TAGMASK;
+	if (!ipc_output || !newtags)
+		return;
+	/* go through view()/toggleview() to keep the per-tag layouts right */
+	selmon = ipc_output->mon;
+	if (toggle_tagset)
+		view(&(Arg){.ui = newtags});
+	else
+		toggleview(&(Arg){.ui = newtags ^ selmon->tagset[selmon->seltags]});
+}
+
+int
+exclusivefocus(void)
+{
+	/* is a layer surface with exclusive keyboard interactivity focused? */
+	LayerSurface *l = NULL;
+
+	return toplevel_from_wlr_surface(seat->keyboard_state.focused_surface, NULL, &l) == LayerShell
+			&& l->layer_surface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
+}
+
 void
 focusclient(Client *c, LayerSurface *l, int lift)
 {
@@ -1723,11 +2041,16 @@ focusclient(Client *c, LayerSurface *l, int lift)
 		 * handling a drag operation */
 		if (!(old_l && old_l->layer_surface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE)
 				&& !seat->drag)
-			client_set_border_color(c, focuscolor);
+			client_set_border_color(c, (float[])COLOR(colors[SchemeSel]));
+		if (c->ishidden) {
+			c->tempshow = 1;
+			c->ishidden = 0;
+			arrange(c->mon);
+		}
 	}
 
 	/* If an overlay is focused, don't focus or activate the client,
-	 * but only update its position in fstack to render its border with focuscolor
+	 * but only update its position in fstack to render its border with its color
 	 * and focus it after the overlay is closed. */
 	if (!l && old && (!c || client_surface(c) != old)
 			&& old_client_type == LayerShell && wlr_scene_node_coords(
@@ -1739,9 +2062,14 @@ focusclient(Client *c, LayerSurface *l, int lift)
 	if (focused_client && focused_client != c && !(c && client_is_unmanaged(c))) {
 		struct wlr_surface *s = client_surface(focused_client);
 		if (c || !l)
-			client_set_border_color(focused_client, bordercolor);
+			client_set_border_color(focused_client, (float[])COLOR(colors[SchemeNorm]));
 		if (s && s->mapped)
 			client_activate_surface(s, 0);
+		if (focused_client->tempshow) {
+			focused_client->tempshow = 0;
+			focused_client->ishidden = 1;
+			arrange(focused_client->mon);
+		}
 		focused_client = NULL;
 	}
 	printstatus();
@@ -1779,32 +2107,79 @@ focusmon(const Arg *arg)
 		while (!selmon->wlr_output->enabled && i++ < nmons);
 	}
 	focusclient(focustop(selmon), NULL, 1);
+	warp(focustop(selmon));
 }
 
 void
-focusstack(const Arg *arg)
+focusstack(const Arg *arg, int hid)
 {
 	/* Focus the next or previous client (in tiling order) on selmon */
-	Client *c, *sel = focustop(selmon);
+	Client *c, *sel;
+
+	if (hid) {
+	    wl_list_for_each(sel, &fstack, flink)
+		    if (VISIBLE(sel, selmon))
+				break;
+	} else {
+		sel = focustop(selmon);
+	}
+
 	if (!sel || (sel->isfullscreen && !client_has_children(sel)))
 		return;
 	if (arg->i > 0) {
 		wl_list_for_each(c, &sel->link, link) {
 			if (&c->link == &clients)
 				continue; /* wrap past the sentinel node */
-			if (VISIBLEON(c, selmon))
+			if (!hid && VISIBLEON(c, selmon))
+				break; /* found it */
+			if (hid && VISIBLE(c, selmon))
 				break; /* found it */
 		}
 	} else {
 		wl_list_for_each_reverse(c, &sel->link, link) {
 			if (&c->link == &clients)
 				continue; /* wrap past the sentinel node */
-			if (VISIBLEON(c, selmon))
+			if (!hid && VISIBLEON(c, selmon))
+				break; /* found it */
+			if (hid && VISIBLE(c, selmon))
 				break; /* found it */
 		}
 	}
 	/* If only one client is visible on selmon, then c == sel */
 	focusclient(c, NULL, 1);
+	warpsel();
+}
+
+void
+focusstackhid(const Arg *arg)
+{
+	focusstack(arg, 1);
+}
+
+/* stack position to act on: arg >= 0 counts from the top, -1 is the last */
+void
+focusstackpos(const Arg *arg)
+{
+	Client *c, *target = NULL, *sel = focustop(selmon);
+	int i = arg->i;
+
+	if (!sel || sel->isfullscreen)
+		return;
+	wl_list_for_each(c, &clients, link) {
+		if (!VISIBLEON(c, selmon))
+			continue;
+		target = c;
+		if (i-- == 0)
+			break;
+	}
+	focusclient(target, NULL, 1);
+	warpsel();
+}
+
+void
+focusstackvis(const Arg *arg)
+{
+	focusstack(arg, 0);
 }
 
 /* We probably should change the name of this: it sounds like it
@@ -1874,11 +2249,26 @@ handlesig(int signo)
 }
 
 void
+hide(const Arg *arg)
+{
+	Client *c = focustop(selmon);
+
+	if (!c || client_is_unmanaged(c) || c->isfullscreen)
+		return;
+
+	if (!c->ishidden && !c->tempshow) {
+		c->ishidden = 1;
+		arrange(c->mon);
+		focusclient(focustop(c->mon), NULL, 1);
+	}
+}
+
+void
 incnmaster(const Arg *arg)
 {
 	if (!arg || !selmon)
 		return;
-	selmon->nmaster = MAX(selmon->nmaster + arg->i, 0);
+	selmon->nmaster = selmon->pertag->nmasters[selmon->pertag->curtag] = MAX(selmon->nmaster + arg->i, 0);
 	arrange(selmon);
 }
 
@@ -1941,9 +2331,8 @@ keypress(struct wl_listener *listener, void *data)
 	xkb_layout_index_t layout = xkb_state_key_get_layout(kb->xkb_state, keycode);
 	int handled = 0;
 
-	// Get the keysyms for level 0 (normal) and level 1 (shifted)
-	// Only one keysym for each level:
-	// multiple keysyms per keycode don't really exist in the real world
+	/* Get the keysyms for level 0 (normal) and level 1 (shifted). Only one for
+	 * each level: multiple keysyms per keycode don't really exist */
 	for (int i = 0; i < 2; i++)
 		group->keysyms[i] = keymap_get_one_sym_by_level(kb->keymap, keycode, layout, i);
 	group->mods = wlr_keyboard_get_modifiers(&group->wlr_group->keyboard);
@@ -2108,7 +2497,7 @@ mapnotify(struct wl_listener *listener, void *data)
 
 	for (i = 0; i < 4; i++) {
 		c->border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-				c->isurgent ? urgentcolor : bordercolor);
+			(float[])COLOR(colors[c->isurgent ? SchemeUrg : SchemeNorm]));
 		c->border[i]->node.data = c;
 	}
 
@@ -2130,12 +2519,17 @@ mapnotify(struct wl_listener *listener, void *data)
 	c->foreign_toplevel_handle = wlr_ext_foreign_toplevel_handle_v1_create(
 			foreign_toplevel_list, &foreign_toplevel_state);
 	c->foreign_toplevel_handle->data = c;
+	c->wlr_toplevel_handle = wlr_foreign_toplevel_handle_v1_create(wlr_toplevel_mgr);
+	wlr_foreign_toplevel_handle_v1_set_app_id(c->wlr_toplevel_handle, foreign_toplevel_state.app_id);
+	wlr_foreign_toplevel_handle_v1_set_title(c->wlr_toplevel_handle, foreign_toplevel_state.title);
+	LISTEN(&c->wlr_toplevel_handle->events.request_activate, &c->toplevel_activate, toplevelactivate);
+	LISTEN(&c->wlr_toplevel_handle->events.request_minimize, &c->toplevel_minimize, toplevelminimize);
+	LISTEN(&c->wlr_toplevel_handle->events.request_close, &c->toplevel_close, toplevelclose);
 	c->image_capture_scene = wlr_scene_create();
 	c->image_capture_scene->restack_xwayland_surfaces = 0;
 	c->image_capture_tree = c->type == XDGShell
 			? wlr_scene_xdg_surface_create(&c->image_capture_scene->tree, c->surface.xdg)
 			: wlr_scene_subsurface_tree_create(&c->image_capture_scene->tree, client_surface(c));
-
 
 	/* Set initial monitor, tags, floating status, and focus:
 	 * we always consider floating, clients that have parent and thus
@@ -2504,44 +2898,6 @@ pointerfocus(Client *c, LayerSurface *l, struct wlr_surface *surface, double sx,
 }
 
 void
-printstatus(void)
-{
-	Monitor *m = NULL;
-	Client *c;
-	uint32_t occ, urg, sel;
-
-	wl_list_for_each(m, &mons, link) {
-		occ = urg = 0;
-		wl_list_for_each(c, &clients, link) {
-			if (c->mon != m)
-				continue;
-			occ |= c->tags;
-			if (c->isurgent)
-				urg |= c->tags;
-		}
-		if ((c = focustop(m))) {
-			printf("%s title %s\n", m->wlr_output->name, client_get_title(c));
-			printf("%s appid %s\n", m->wlr_output->name, client_get_appid(c));
-			printf("%s fullscreen %d\n", m->wlr_output->name, c->isfullscreen);
-			printf("%s floating %d\n", m->wlr_output->name, c->isfloating);
-			sel = c->tags;
-		} else {
-			printf("%s title \n", m->wlr_output->name);
-			printf("%s appid \n", m->wlr_output->name);
-			printf("%s fullscreen \n", m->wlr_output->name);
-			printf("%s floating \n", m->wlr_output->name);
-			sel = 0;
-		}
-
-		printf("%s selmon %u\n", m->wlr_output->name, m == selmon);
-		printf("%s tags %"PRIu32" %"PRIu32" %"PRIu32" %"PRIu32"\n",
-			m->wlr_output->name, occ, m->tagset[m->seltags], sel, urg);
-		printf("%s layout %s\n", m->wlr_output->name, m->ltsymbol);
-	}
-	fflush(stdout);
-}
-
-void
 powermgrsetmode(struct wl_listener *listener, void *data)
 {
 	struct wlr_output_power_v1_set_mode_event *event = data;
@@ -2563,6 +2919,43 @@ powermgrsetmode(struct wl_listener *listener, void *data)
 
 	m->asleep = !event->mode;
 	updatemons(NULL, NULL);
+}
+
+void
+printstatus(void)
+{
+	Client *c;
+	Monitor *m;
+
+	/* oldest first, so tabs keep their order when switching tags */
+	wl_list_for_each_reverse(c, &clients, link)
+		toplevelsync(c);
+	wl_list_for_each(m, &mons, link)
+		dwl_ipc_output_printstatus(m);
+}
+
+void
+pushstackpos(const Arg *arg)
+{
+	Client *c, *sel = focustop(selmon);
+	struct wl_list *after = &clients;
+	int i = arg->i;
+
+	if (!sel)
+		return;
+	wl_list_for_each(c, &clients, link) {
+		if (!VISIBLEON(c, selmon) || c == sel)
+			continue;
+		if (i-- == 0)
+			break;
+		after = &c->link;
+	}
+	if (after == &sel->link)
+		return;
+	wl_list_remove(&sel->link);
+	wl_list_insert(after, &sel->link);
+	arrange(selmon);
+	warpsel();
 }
 
 void
@@ -2722,22 +3115,14 @@ run(char *startup_cmd)
 
 	/* Now that the socket exists and the backend is started, run the startup command */
 	if (startup_cmd) {
-		int piperw[2];
-		if (pipe(piperw) < 0)
-			die("startup: pipe:");
 		if ((child_pid = fork()) < 0)
 			die("startup: fork:");
 		if (child_pid == 0) {
+			close(STDIN_FILENO);
 			setsid();
-			dup2(piperw[0], STDIN_FILENO);
-			close(piperw[0]);
-			close(piperw[1]);
 			execl("/bin/sh", "/bin/sh", "-c", startup_cmd, NULL);
 			die("startup: execl:");
 		}
-		dup2(piperw[1], STDOUT_FILENO);
-		close(piperw[1]);
-		close(piperw[0]);
 	}
 
 	/* Mark stdout as non-blocking to avoid the startup script
@@ -2844,10 +3229,10 @@ setlayout(const Arg *arg)
 	if (!selmon)
 		return;
 	if (!arg || !arg->v || arg->v != selmon->lt[selmon->sellt])
-		selmon->sellt ^= 1;
+		selmon->sellt = selmon->pertag->sellts[selmon->pertag->curtag] ^= 1;
 	if (arg && arg->v)
-		selmon->lt[selmon->sellt] = (Layout *)arg->v;
-	strncpy(selmon->ltsymbol, selmon->lt[selmon->sellt]->symbol, LENGTH(selmon->ltsymbol));
+		selmon->lt[selmon->sellt] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt] = (Layout *)arg->v;
+	strncpy(selmon->ltsymbol, selmon->lt[selmon->sellt]->symbol, sizeof(selmon->ltsymbol));
 	arrange(selmon);
 	printstatus();
 }
@@ -2863,7 +3248,7 @@ setmfact(const Arg *arg)
 	f = arg->f < 1.0f ? arg->f + selmon->mfact : arg->f - 1.0f;
 	if (f < 0.1 || f > 0.9)
 		return;
-	selmon->mfact = f;
+	selmon->mfact = selmon->pertag->mfacts[selmon->pertag->curtag] = f;
 	arrange(selmon);
 }
 
@@ -3031,7 +3416,7 @@ setup(void)
 	output_layout = wlr_output_layout_create(dpy);
 	wl_signal_add(&output_layout->events.change, &layout_change);
 
-    wlr_xdg_output_manager_v1_create(dpy, output_layout);
+	wlr_xdg_output_manager_v1_create(dpy, output_layout);
 
 	/* Configure a listener to be notified when new outputs are available on the
 	 * backend. */
@@ -3070,8 +3455,12 @@ setup(void)
 	wlr_scene_node_set_enabled(&locked_bg->node, 0);
 
 	foreign_toplevel_list = wlr_ext_foreign_toplevel_list_v1_create(dpy,1);
+	wlr_toplevel_mgr = wlr_foreign_toplevel_manager_v1_create(dpy);
+
+	/* tags/layout for the bar (waybar) */
+	wl_global_create(dpy, &zdwl_ipc_manager_v2_interface, 2, NULL, dwl_ipc_manager_bind);
 	ext_foreign_toplevel_image_capture_source_manager_v1 =
-            wlr_ext_foreign_toplevel_image_capture_source_manager_v1_create(dpy, 1);
+			wlr_ext_foreign_toplevel_image_capture_source_manager_v1_create(dpy, 1);
 	wl_signal_add(&ext_foreign_toplevel_image_capture_source_manager_v1->events.new_request,
 			&new_foreign_toplevel_capture_request);
 
@@ -3098,8 +3487,8 @@ setup(void)
 	 * Xcursor themes to source cursor images from and makes sure that cursor
 	 * images are available at all scale factors on the screen (necessary for
 	 * HiDPI support). Scaled cursors will be loaded with each output. */
-	cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
-	setenv("XCURSOR_SIZE", "24", 1);
+	cursor_mgr = wlr_xcursor_manager_create(NULL, 48);
+	setenv("XCURSOR_SIZE", "48", 1);
 
 	/*
 	 * wlr_cursor *only* displays an image on screen. It does not move around
@@ -3131,8 +3520,8 @@ setup(void)
 	wl_signal_add(&virtual_keyboard_mgr->events.new_virtual_keyboard,
 			&new_virtual_keyboard);
 	virtual_pointer_mgr = wlr_virtual_pointer_manager_v1_create(dpy);
-    wl_signal_add(&virtual_pointer_mgr->events.new_virtual_pointer,
-            &new_virtual_pointer);
+	wl_signal_add(&virtual_pointer_mgr->events.new_virtual_pointer,
+			&new_virtual_pointer);
 
 	seat = wlr_seat_create(dpy, "seat0");
 	wl_signal_add(&seat->events.request_set_cursor, &request_cursor);
@@ -3170,6 +3559,20 @@ setup(void)
 		fprintf(stderr, "failed to setup XWayland X server, continuing without it\n");
 	}
 #endif
+}
+
+/* unhide, view and focus a client */
+void
+showclient(Client *c)
+{
+	if (!c->mon || locked)
+		return;
+	selmon = c->mon;
+	c->ishidden = c->tempshow = 0;
+	if (!VISIBLE(c, selmon))
+		view(&(Arg){.ui = c->tags & -c->tags});
+	focusclient(c, NULL, 1);
+	arrange(selmon);
 }
 
 struct wlr_scene_node *
@@ -3224,9 +3627,39 @@ snapshot(struct wlr_scene_node *node, struct wlr_scene_tree *parent, void *data)
 }
 
 void
+show(const Arg *arg)
+{
+	Client *c = focustop(selmon);
+
+	if (!c)
+		return;
+
+	if (c->tempshow) {
+		c->ishidden = 0;
+		c->tempshow = 0;
+		arrange(c->mon);
+	}
+}
+
+void
+showall(const Arg *arg)
+{
+	Client *c;
+
+	wl_list_for_each(c, &clients, link)
+		if (VISIBLE(c, selmon))
+			c->ishidden = c->tempshow = 0;
+
+	arrange(selmon);
+	focusclient(focustop(selmon), NULL, 1);
+}
+
+void
 spawn(const Arg *arg)
 {
 	if (fork() == 0) {
+		close(STDIN_FILENO);
+		open("/dev/null", O_RDWR);
 		dup2(STDERR_FILENO, STDOUT_FILENO);
 		setsid();
 		execvp(((char **)arg->v)[0], (char **)arg->v);
@@ -3333,13 +3766,85 @@ void
 toggleview(const Arg *arg)
 {
 	uint32_t newtagset;
+	size_t i;
 	if (!(newtagset = selmon ? selmon->tagset[selmon->seltags] ^ (arg->ui & TAGMASK) : 0))
 		return;
+
+	if (newtagset == (uint32_t)~0) {
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+		selmon->pertag->curtag = 0;
+	}
+
+	/* test if the user did not select the same tag */
+	if (!(newtagset & 1 << (selmon->pertag->curtag - 1))) {
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+		for (i = 0; !(newtagset & 1 << i); i++) ;
+		selmon->pertag->curtag = i + 1;
+	}
+
+	/* apply settings for this view */
+	selmon->nmaster = selmon->pertag->nmasters[selmon->pertag->curtag];
+	selmon->mfact = selmon->pertag->mfacts[selmon->pertag->curtag];
+	selmon->sellt = selmon->pertag->sellts[selmon->pertag->curtag];
+	selmon->lt[selmon->sellt] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt];
+	selmon->lt[selmon->sellt^1] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt^1];
 
 	selmon->tagset[selmon->seltags] = newtagset;
 	focusclient(focustop(selmon), NULL, 1);
 	arrange(selmon);
 	printstatus();
+}
+
+void
+toplevelactivate(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, toplevel_activate);
+	showclient(c);
+}
+
+void
+toplevelclose(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, toplevel_close);
+	client_send_close(c);
+}
+
+void
+toplevelminimize(struct wl_listener *listener, void *data)
+{
+	Client *c = wl_container_of(listener, c, toplevel_minimize);
+	struct wlr_foreign_toplevel_handle_v1_minimized_event *event = data;
+
+	if (!event->minimized) {
+		showclient(c);
+	} else if (c->mon && !c->ishidden && !c->isfullscreen) {
+		c->ishidden = 1;
+		c->tempshow = 0;
+		focusclient(focustop(selmon), NULL, 1);
+		arrange(c->mon);
+	}
+}
+
+/* Tell taskbars what they need to know: the output (only while the client's
+ * tag is shown, so they list the current tag), hidden, focused, fullscreen */
+void
+toplevelsync(Client *c)
+{
+	struct wlr_foreign_toplevel_handle_v1 *t = c->wlr_toplevel_handle;
+	Monitor *m = VISIBLE(c, c->mon) ? c->mon : NULL;
+
+	if (!t)
+		return;
+	if (m != c->toplevel_mon) {
+		if (c->toplevel_mon)
+			wlr_foreign_toplevel_handle_v1_output_leave(t, c->toplevel_mon->wlr_output);
+		if (m)
+			wlr_foreign_toplevel_handle_v1_output_enter(t, m->wlr_output);
+		c->toplevel_mon = m;
+	}
+	wlr_foreign_toplevel_handle_v1_set_minimized(t, c->ishidden);
+	wlr_foreign_toplevel_handle_v1_set_fullscreen(t, c->isfullscreen);
+	wlr_foreign_toplevel_handle_v1_set_activated(t, c == focustop(selmon));
 }
 
 void
@@ -3487,6 +3992,14 @@ unmapnotify(struct wl_listener *listener, void *data)
 		wlr_ext_foreign_toplevel_handle_v1_destroy(c->foreign_toplevel_handle);
 		c->foreign_toplevel_handle = NULL;
 	}
+	if (c->wlr_toplevel_handle) {
+		wl_list_remove(&c->toplevel_activate.link);
+		wl_list_remove(&c->toplevel_minimize.link);
+		wl_list_remove(&c->toplevel_close.link);
+		wlr_foreign_toplevel_handle_v1_destroy(c->wlr_toplevel_handle);
+		c->wlr_toplevel_handle = NULL;
+		c->toplevel_mon = NULL;
+	}
 	wlr_scene_node_destroy(&c->image_capture_scene->tree.node);
 	c->image_capture_scene = NULL;
 	c->image_capture_source = NULL;
@@ -3618,6 +4131,8 @@ updatemons(struct wl_listener *listener, void *data)
 		}
 	}
 
+	printstatus();
+
 	/* FIXME: figure out why the cursor image is at 0,0 after turning all
 	 * the monitors on.
 	 * Move the cursor image where it used to be. It does not generate a
@@ -3643,6 +4158,10 @@ updatetitle(struct wl_listener *listener, void *data)
 		wlr_ext_foreign_toplevel_handle_v1_update_state(c->foreign_toplevel_handle,
 				&foreign_toplevel_state);
 	}
+	if (c->wlr_toplevel_handle) {
+		wlr_foreign_toplevel_handle_v1_set_app_id(c->wlr_toplevel_handle, client_get_appid(c));
+		wlr_foreign_toplevel_handle_v1_set_title(c->wlr_toplevel_handle, client_get_title(c));
+	}
 }
 
 void
@@ -3654,24 +4173,53 @@ urgent(struct wl_listener *listener, void *data)
 	if (!c || c == focustop(selmon))
 		return;
 
+	/* like dwm's focusonnetactive patch */
+	if (client_surface(c)->mapped && c->mon) {
+		showclient(c);
+		return;
+	}
+
 	c->isurgent = 1;
 	printstatus();
 
 	if (client_surface(c)->mapped)
-		client_set_border_color(c, urgentcolor);
+		client_set_border_color(c, (float[])COLOR(colors[SchemeUrg]));
 }
 
 void
 view(const Arg *arg)
 {
+	size_t i, tmptag;
+
 	if (!selmon || (arg->ui & TAGMASK) == selmon->tagset[selmon->seltags])
 		return;
 	selmon->seltags ^= 1; /* toggle sel tagset */
-	if (arg->ui & TAGMASK)
+	if (arg->ui & TAGMASK) {
 		selmon->tagset[selmon->seltags] = arg->ui & TAGMASK;
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+
+		if ((arg->ui & TAGMASK) == TAGMASK)
+			selmon->pertag->curtag = 0;
+		else {
+			for (i = 0; !(arg->ui & 1 << i); i++) ;
+			selmon->pertag->curtag = i + 1;
+		}
+	} else {
+		tmptag = selmon->pertag->prevtag;
+		selmon->pertag->prevtag = selmon->pertag->curtag;
+		selmon->pertag->curtag = tmptag;
+	}
+
+	selmon->nmaster = selmon->pertag->nmasters[selmon->pertag->curtag];
+	selmon->mfact = selmon->pertag->mfacts[selmon->pertag->curtag];
+	selmon->sellt = selmon->pertag->sellts[selmon->pertag->curtag];
+	selmon->lt[selmon->sellt] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt];
+	selmon->lt[selmon->sellt^1] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt^1];
+
 	focusclient(focustop(selmon), NULL, 1);
 	arrange(selmon);
 	printstatus();
+	warpsel();
 }
 
 void
@@ -3700,6 +4248,29 @@ virtualpointer(struct wl_listener *listener, void *data)
 	if ((device->data = event->suggested_output))
 		wlr_cursor_map_input_to_output(cursor, device, event->suggested_output);
 	wlr_seat_set_capabilities(seat, seat->capabilities | WL_SEAT_CAPABILITY_POINTER);
+}
+
+/* like dwm's warp patch: bring the pointer along with keyboard focus */
+void
+warp(Client *c)
+{
+	const struct wlr_box *b;
+
+	if (!selmon || locked || cursor_mode == CurMove || cursor_mode == CurResize)
+		return;
+	b = c ? &c->geom : &selmon->m;
+	if (c && wlr_box_contains_point(b, cursor->x, cursor->y))
+		return;
+	wlr_cursor_warp_closest(cursor, NULL, b->x + b->width / 2.0, b->y + b->height / 2.0);
+	motionnotify(0, NULL, 0, 0, 0, 0);
+}
+
+void
+warpsel(void)
+{
+	Client *c = focustop(selmon);
+	if (c && (selmon->lt[selmon->sellt]->arrange != monocle || c->isfloating))
+		warp(c);
 }
 
 Monitor *
@@ -3768,6 +4339,88 @@ zoom(const Arg *arg)
 
 	focusclient(sel, NULL, 1);
 	arrange(selmon);
+	warpsel();
+}
+
+void
+cyclelayout(const Arg *arg)
+{
+	int i;
+
+	if (!selmon)
+		return;
+	for (i = 0; i < (int)LENGTH(layouts); i++)
+		if (selmon->lt[selmon->sellt] == &layouts[i])
+			break;
+	i = (i + arg->i + LENGTH(layouts)) % LENGTH(layouts);
+	setlayout(&(Arg){.v = &layouts[i]});
+}
+
+void
+shiftview(const Arg *arg)
+{
+	Arg shifted;
+
+	if (!selmon)
+		return;
+	if (arg->i > 0)
+		shifted.ui = ((selmon->tagset[selmon->seltags] << arg->i)
+			| (selmon->tagset[selmon->seltags] >> (LENGTH(tags) - arg->i))) & TAGMASK;
+	else
+		shifted.ui = ((selmon->tagset[selmon->seltags] >> -arg->i)
+			| (selmon->tagset[selmon->seltags] << (LENGTH(tags) + arg->i))) & TAGMASK;
+	view(&shifted);
+}
+
+void
+shiftboth(const Arg *arg)
+{
+	Arg shifted;
+	Client *sel;
+
+	if (!selmon || !(sel = focustop(selmon)))
+		return;
+	if (arg->i > 0)
+		shifted.ui = ((selmon->tagset[selmon->seltags] << arg->i)
+			| (selmon->tagset[selmon->seltags] >> (LENGTH(tags) - arg->i))) & TAGMASK;
+	else
+		shifted.ui = ((selmon->tagset[selmon->seltags] >> -arg->i)
+			| (selmon->tagset[selmon->seltags] << (LENGTH(tags) + arg->i))) & TAGMASK;
+	sel->tags = shifted.ui;
+	view(&shifted);
+}
+
+void
+movestack(const Arg *arg)
+{
+	Client *c = NULL, *sel = focustop(selmon);
+
+	if (!sel || sel->isfloating || sel->isfullscreen)
+		return;
+	if (arg->i > 0) {
+		wl_list_for_each(c, &sel->link, link) {
+			if (&c->link == &clients)
+				continue;
+			if (VISIBLEON(c, selmon) && !c->isfloating)
+				break;
+		}
+	} else {
+		wl_list_for_each_reverse(c, &sel->link, link) {
+			if (&c->link == &clients)
+				continue;
+			if (VISIBLEON(c, selmon) && !c->isfloating)
+				break;
+		}
+	}
+	if (!c || c == sel || &c->link == &clients)
+		return;
+	wl_list_remove(&sel->link);
+	if (arg->i > 0)
+		wl_list_insert(&c->link, &sel->link);
+	else
+		wl_list_insert(c->link.prev, &sel->link);
+	arrange(selmon);
+	warpsel();
 }
 
 #ifdef XWAYLAND
@@ -3792,7 +4445,7 @@ activatex11(struct wl_listener *listener, void *data)
 	printstatus();
 
 	if (surface && surface->mapped)
-		client_set_border_color(c, urgentcolor);
+		client_set_border_color(c, (float[])COLOR(colors[SchemeUrg]));
 }
 
 void
@@ -3897,7 +4550,7 @@ sethints(struct wl_listener *listener, void *data)
 	printstatus();
 
 	if (c->isurgent && surface && surface->mapped)
-		client_set_border_color(c, urgentcolor);
+		client_set_border_color(c, (float[])COLOR(colors[SchemeUrg]));
 }
 
 void
