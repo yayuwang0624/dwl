@@ -1,13 +1,28 @@
 #!/bin/sh
 # Start dwl from a TTY (counterpart of `startx` + ~/.xinitrc).
+if [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then
+	echo "start-dwl: already in a graphical session; quit it and run this from a TTY" >&2
+	exit 1
+fi
+
 export XDG_CURRENT_DESKTOP=dwl
 export XDG_SESSION_TYPE=wayland
 export DESKTOP_SESSION=dwl
-export GTK_IM_MODULE=ibus
-export QT_IM_MODULE=ibus
-export XMODIFIERS=@im=ibus
+# GTK apps talk to fcitx5 through dwl's Wayland input-method support (ime.h), so
+# GTK_IM_MODULE must stay unset. X11 apps use XMODIFIERS.
+unset GTK_IM_MODULE
+export QT_IM_MODULE=fcitx
+export XMODIFIERS=@im=fcitx
+export SDL_IM_MODULE=fcitx
+export GLFW_IM_MODULE=ibus
 export MOZ_ENABLE_WAYLAND=1
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export XCURSOR_THEME=phinger-cursors-light
 export XCURSOR_SIZE=48
 
 mkdir -p "$HOME/.cache"
-dwl-status | dwl -s dwl-autostart.sh >"$HOME/.cache/dwl.log" 2>&1
+dwl -s dwl-autostart.sh </dev/null >"$HOME/.cache/dwl.log" 2>&1
+
+# don't leak this session into a later startx/dwm one
+systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP \
+	XDG_SESSION_TYPE GTK_IM_MODULE QT_IM_MODULE XMODIFIERS
